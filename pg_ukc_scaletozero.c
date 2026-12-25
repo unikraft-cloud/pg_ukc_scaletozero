@@ -8,6 +8,7 @@
 #include "fmgr.h"
 #include "utils/elog.h"
 #include "executor/executor.h"
+#include "storage/ipc.h"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -21,6 +22,10 @@ static void onExecutorRun(QueryDesc *queryDesc,
 						  bool execute_once);
 
 static int disable_stz_fd = -1;
+
+static void ctrlScaleToZero(int disable);
+static int holds = 0;
+static bool exit_callback_registered = false;
 
 void _PG_init(void);
 void _PG_init(void)
@@ -53,6 +58,16 @@ void _PG_fini(void)
 	disable_stz_fd = -1;
 }
 
+/* A fatal error ends the backend and does not run PG_FINALLY. The count in the
+ * control file belongs to the VM, so a hold that stays keeps the VM awake until
+ * the next restart.
+ */
+static void releaseHoldsOnExit(int code, Datum arg)
+{
+	while (holds > 0)
+		ctrlScaleToZero(0);
+}
+
 static void ctrlScaleToZero(int disable)
 {
 	ssize_t res;
@@ -60,6 +75,13 @@ static void ctrlScaleToZero(int disable)
 
 	if (disable_stz_fd == -1)
 		return;
+
+	if (disable && !exit_callback_registered)
+	{
+		on_proc_exit(releaseHoldsOnExit, 0);
+		exit_callback_registered = true;
+	}
+	holds += (disable) ? 1 : -1;
 
 	res = write(disable_stz_fd, (disable) ? "+" : "-", 1);
 	if (res == -1)
